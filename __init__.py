@@ -83,12 +83,16 @@ def generate_audio_lrc_task(col):
     """
     Runs in a background thread via QueryOp, updating the progress label via mw.taskman.run_on_main.
     """
-    mw.taskman.run_on_main(lambda: mw.progress.update(label="Searching for tomorrow's cards..."))
+    mw.taskman.run_on_main(lambda: mw.progress.update(label="Searching for review cards..."))
     deck_filter = 'deck:"Kaishi 1.5k"'
 
-    # 1a. Find review cards scheduled for tomorrow (prop:due=1)
-    review_query = f"{deck_filter} prop:due=1".strip()
-    review_card_ids = list(col.find_cards(review_query))
+    # 1a. Prefer review cards due today (prop:due=0); fall back to tomorrow (prop:due=1) if none found
+    due_today_query = f"{deck_filter} prop:due=0".strip()
+    review_card_ids = list(col.find_cards(due_today_query))
+
+    if not review_card_ids:
+        due_tomorrow_query = f"{deck_filter} prop:due=1".strip()
+        review_card_ids = list(col.find_cards(due_tomorrow_query))
 
     # 1b. Find new cards (excluding suspended ones) and slice the first 10
     new_query = f"{deck_filter} is:new -is:suspended".strip()
@@ -100,7 +104,7 @@ def generate_audio_lrc_task(col):
     ))
 
     if not review_card_ids and not tomorrow_new_card_ids:
-        return {"success": False, "message": "No cards found for tomorrow."}
+        return {"success": False, "message": "No cards found."}
 
     media_folder = col.media.dir()
     ffmpeg_executable = "/opt/homebrew/bin/ffmpeg"
@@ -114,13 +118,13 @@ def generate_audio_lrc_task(col):
             card = col.get_card(cid)
             stability_days = get_card_stability(card)
             repeat_count = get_repeat_count(stability_days)
-            
+
             note = card.note()
             fields = dict(zip(note.keys(), note.values()))
-            
+
             sentence_text = fields.get("Sentence", "").strip()
             sentence_audio_field = fields.get("Sentence Audio", "")
-            
+
             match = re.search(r"\[sound:(.*?)\]", sentence_audio_field)
             if match:
                 filename = match.group(1)
@@ -141,7 +145,7 @@ def generate_audio_lrc_task(col):
     if not review_playlist and not new_playlist:
         if os.path.exists(temp_dir):
             shutil.rmtree(temp_dir)
-        return {"success": False, "message": "No valid audio files found on disk for today's cards."}
+        return {"success": False, "message": "No valid audio files found on disk for these cards."}
 
     # Create silence assets using ffmpeg
     mw.taskman.run_on_main(lambda: mw.progress.update(label="Creating silence assets..."))
@@ -175,7 +179,7 @@ def generate_audio_lrc_task(col):
                 trailing = silence_1s_path
             else:
                 trailing = silence_5s_path
-            
+
             blocks.append({
                 "path": item["path"],
                 "sentence": item["sentence"],
