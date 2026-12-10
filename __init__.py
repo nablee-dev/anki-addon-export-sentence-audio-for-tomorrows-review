@@ -1,94 +1,17 @@
-import os
-import re
-import random
-import subprocess
-import datetime
-import json
-import shutil
-import html
-from aqt import mw
-from aqt.qt import QAction, qconnect
-from aqt.utils import showInfo
-from aqt.operations import QueryOp
-
-
-def get_card_stability(card):
-    """
-    Safely extracts FSRS stability (in days) from the card's internal database data field.
-    """
-    try:
-        card_data = getattr(card, "data", None)
-        if card_data:
-            if isinstance(card_data, str) and card_data.startswith("{"):
-                data_dict = json.loads(card_data)
-                if "s" in data_dict:
-                    return float(data_dict["s"])
-            elif isinstance(card_data, bytes):
-                data_dict = json.loads(card_data.decode("utf-8"))
-                if "s" in data_dict:
-                    return float(data_dict["s"])
-
-        result = mw.col.db.scalar("SELECT data FROM cards WHERE id = ?", card.id)
-        if result:
-            if isinstance(result, str) and result.startswith("{"):
-                data_dict = json.loads(result)
-                if "s" in data_dict:
-                    return float(data_dict["s"])
-            elif isinstance(result, bytes):
-                data_dict = json.loads(result.decode("utf-8"))
-                if "s" in data_dict:
-                    return float(data_dict["s"])
-    except Exception as e:
-        print(f"Error reading stability for card {card.id}: {e}")
-        
-    return None
-
-
-def get_repeat_count(stability_days):
-    """
-    Applies your custom repetition rules based on stability in hours/days.
-    """
-    if stability_days is None:
-        return 1
-
-    stability_hours = stability_days * 24.0
-
-    if stability_hours < 0.5:      # < 30 minutes
-        return 10
-    elif stability_hours < 1.0:    # < 1 hour
-        return 8
-    elif stability_hours < 6.0:    # < 6 hours
-        return 6
-    elif stability_hours < 12.0:   # < 12 hours
-        return 4
-    elif stability_hours < 24.0:   # < 24 hours
-        return 2
-    else:                          # >= 24 hours
-        return 1
-
-
-def format_duration_lrc(seconds):
-    """
-    Returns a standard LRC timestamp format [mm:ss.xx] (minutes:seconds.hundredths).
-    """
-    mins, secs = divmod(seconds, 60)
-    hours, mins = divmod(mins, 60)
-    if hours > 0:
-        total_mins = int(hours * 60 + mins)
-        return f"[{total_mins:02d}:{secs:05.2f}]"
-    return f"[{int(mins):02d}:{secs:05.2f}]"
-
-
 def generate_audio_lrc_task(col):
     """
     Runs in a background thread via QueryOp, updating the progress label via mw.taskman.run_on_main.
     """
-    mw.taskman.run_on_main(lambda: mw.progress.update(label="Searching for tomorrow's cards..."))
+    mw.taskman.run_on_main(lambda: mw.progress.update(label="Searching for review cards..."))
     deck_filter = 'deck:"Kaishi 1.5k"'
 
-    # 1a. Find review cards scheduled for tomorrow (prop:due=1)
-    review_query = f"{deck_filter} prop:due=1".strip()
-    review_card_ids = list(col.find_cards(review_query))
+    # 1a. Prefer review cards due today (prop:due=0); fall back to tomorrow (prop:due=1) if none found
+    due_today_query = f"{deck_filter} prop:due=0".strip()
+    review_card_ids = list(col.find_cards(due_today_query))
+
+    if not review_card_ids:
+        due_tomorrow_query = f"{deck_filter} prop:due=1".strip()
+        review_card_ids = list(col.find_cards(due_tomorrow_query))
 
     # 1b. Find new cards (excluding suspended ones) and slice the first 10
     new_query = f"{deck_filter} is:new -is:suspended".strip()
@@ -100,7 +23,7 @@ def generate_audio_lrc_task(col):
     ))
 
     if not review_card_ids and not tomorrow_new_card_ids:
-        return {"success": False, "message": "No cards found for tomorrow."}
+        return {"success": False, "message": "No cards found."}
 
     media_folder = col.media.dir()
     ffmpeg_executable = "/opt/homebrew/bin/ffmpeg"
@@ -114,13 +37,13 @@ def generate_audio_lrc_task(col):
             card = col.get_card(cid)
             stability_days = get_card_stability(card)
             repeat_count = get_repeat_count(stability_days)
-            
+
             note = card.note()
             fields = dict(zip(note.keys(), note.values()))
-            
+
             sentence_text = fields.get("Sentence", "").strip()
             sentence_audio_field = fields.get("Sentence Audio", "")
-            
+
             match = re.search(r"\[sound:(.*?)\]", sentence_audio_field)
             if match:
                 filename = match.group(1)
@@ -141,7 +64,7 @@ def generate_audio_lrc_task(col):
     if not review_playlist and not new_playlist:
         if os.path.exists(temp_dir):
             shutil.rmtree(temp_dir)
-        return {"success": False, "message": "No valid audio files found on disk for today's cards."}
+        return {"success": False, "message": "No valid audio files found on disk for these cards."}
 
     # Create silence assets using ffmpeg
     mw.taskman.run_on_main(lambda: mw.progress.update(label="Creating silence assets..."))
@@ -175,7 +98,7 @@ def generate_audio_lrc_task(col):
                 trailing = silence_1s_path
             else:
                 trailing = silence_5s_path
-            
+
             blocks.append({
                 "path": item["path"],
                 "sentence": item["sentence"],
@@ -290,39 +213,3 @@ def generate_audio_lrc_task(col):
         shutil.rmtree(temp_dir)
 
     return generation_results
-
-
-def on_generation_complete(result):
-    """
-    Triggered safely back on Anki's main thread when background processing finishes.
-    """
-    if not result:
-        return
-    if result.get("success"):
-        msg = "Success! Created separate audio + LRC files in your Downloads:\n"
-        if "review" in result:
-            msg += f"\n• **Review Cards**:\n  - {result['review']['audio']}\n  - {result['review']['lrc']}"
-        if "new" in result:
-            msg += f"\n• **New Cards**:\n  - {result['new']['audio']}\n  - {result['new']['lrc']}"
-        showInfo(msg)
-    else:
-        showInfo(result.get("message", "An unknown error occurred."))
-
-
-def start_generation_with_progress():
-    if not mw.col:
-        showInfo("Anki collection is not loaded.")
-        return
-
-    op = QueryOp(
-        parent=mw,
-        op=lambda col: generate_audio_lrc_task(col),
-        success=on_generation_complete
-    )
-    op.with_progress(label="Preparing generation...").run_in_background()
-
-
-# Add a menu item under Anki's "Tools" menu
-action = QAction("Generate Audio + LRC Review Files", mw)
-qconnect(action.triggered, start_generation_with_progress)
-mw.form.menuTools.addAction(action)
